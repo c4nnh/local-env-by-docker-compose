@@ -1,0 +1,3 @@
+
+# Docker volumes data (if any local data directories exist)
+*.log
