@@ -1,3 +1,7 @@
 
 # Docker volumes data (if any local data directories exist)
 *.log
+
+# Local secrets and OS junk
+plane.env
+.DS_Store

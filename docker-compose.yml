@@ -1,8 +1,11 @@
 version: "3.8"
 
+name: local
+
 services:
   postgres:
-    image: postgres:17-alpine
+    # pgvector/pgvector:pg17 = postgres:17 + pgvector extension (needed by ebchat-llm)
+    image: pgvector/pgvector:pg17
     container_name: postgres
     restart: unless-stopped
     environment:
@@ -79,33 +82,6 @@ services:
       postgres:
         condition: service_healthy
 
-  nats:
-    image: nats:latest
-    container_name: nats
-    restart: unless-stopped
-    ports:
-      - "4222:4222"
-      - "8222:8222"
-      - "6222:6222"
-    volumes:
-      - nats-data:/data
-    networks:
-      - local
-    command: ["-js", "-m", "8222"]
-    healthcheck:
-      test:
-        [
-          "CMD",
-          "wget",
-          "--no-verbose",
-          "--tries=1",
-          "--spider",
-          "http://localhost:8222/healthz",
-        ]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
   minio:
     image: minio/minio:latest
     container_name: minio
@@ -119,13 +95,159 @@ services:
     volumes:
       - minio-data:/data
     networks:
-      - local
+      local:
+        # Plane's proxy resolves the object store by this hostname
+        aliases:
+          - plane-minio
     command: server /data --console-address ":9001"
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
       interval: 10s
       timeout: 5s
       retries: 5
+
+  # --- Plane (project tracker, https://plane.so) ---
+  # Reuses the shared postgres (db "plane"), redis, and minio (bucket "uploads").
+  # UI: http://localhost:8090 - service names web/api/space/admin/live are fixed,
+  # Plane's proxy resolves them by these exact hostnames.
+
+  plane-mq:
+    image: rabbitmq:3.13.6-management-alpine
+    container_name: plane-mq
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: plane
+      RABBITMQ_DEFAULT_PASS: plane
+      RABBITMQ_DEFAULT_VHOST: plane
+    volumes:
+      - plane-mq-data:/var/lib/rabbitmq
+    networks:
+      - local
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  migrator:
+    image: cannh/plane-backend:v1.4.2-custom
+    container_name: plane-migrator
+    command: ./bin/docker-entrypoint-migrator.sh
+    restart: "no"
+    env_file: plane.env
+    networks:
+      - local
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  api:
+    image: cannh/plane-backend:v1.4.2-custom
+    container_name: plane-api
+    command: ./bin/docker-entrypoint-api.sh
+    restart: unless-stopped
+    env_file: plane.env
+    networks:
+      - local
+    depends_on:
+      migrator:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      plane-mq:
+        condition: service_healthy
+
+  worker:
+    image: cannh/plane-backend:v1.4.2-custom
+    container_name: plane-worker
+    command: ./bin/docker-entrypoint-worker.sh
+    restart: unless-stopped
+    env_file: plane.env
+    networks:
+      - local
+    depends_on:
+      - api
+
+  beat-worker:
+    image: cannh/plane-backend:v1.4.2-custom
+    container_name: plane-beat-worker
+    command: ./bin/docker-entrypoint-beat.sh
+    restart: unless-stopped
+    env_file: plane.env
+    networks:
+      - local
+    depends_on:
+      - api
+
+  web:
+    image: cannh/plane-frontend:v1.4.2-custom
+    container_name: plane-web
+    restart: unless-stopped
+    networks:
+      - local
+    depends_on:
+      - api
+
+  space:
+    image: makeplane/plane-space:v1.4.2
+    container_name: plane-space
+    restart: unless-stopped
+    networks:
+      - local
+    depends_on:
+      - api
+      - web
+
+  admin:
+    image: makeplane/plane-admin:v1.4.2
+    container_name: plane-admin
+    restart: unless-stopped
+    networks:
+      - local
+    depends_on:
+      - api
+      - web
+
+  live:
+    image: makeplane/plane-live:v1.4.2
+    container_name: plane-live
+    restart: unless-stopped
+    env_file: plane.env
+    environment:
+      API_BASE_URL: http://api:8000
+    networks:
+      - local
+    depends_on:
+      - api
+      - web
+
+  plane-proxy:
+    image: makeplane/plane-proxy:v1.4.2
+    container_name: plane-proxy
+    restart: unless-stopped
+    environment:
+      APP_DOMAIN: localhost
+      SITE_ADDRESS: ":80"
+      NGINX_PORT: 80
+      BUCKET_NAME: uploads
+      FILE_SIZE_LIMIT: 5242880
+    ports:
+      - "8090:80"
+    networks:
+      - local
+    depends_on:
+      - web
+      - api
+      - space
+      - admin
+      - live
 
 networks:
   local:
@@ -143,7 +265,7 @@ volumes:
     driver: local
   pgadmin-data:
     driver: local
-  nats-data:
-    driver: local
   minio-data:
+    driver: local
+  plane-mq-data:
     driver: local
